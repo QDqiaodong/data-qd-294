@@ -37,6 +37,59 @@ assert adjustments[0].after_cents == 140
 assert store.period_rows('p1')[0][3].price_cents == 100   # sealed book unchanged
 ```
 
+## Recovering a store from a WAL archive
+
+After a crash, an operator has a verified copy of the SQLite main file plus
+offline media captured from the same WAL generation.  `recovery.py` determines
+the highest fully committed point that the available media can prove, and only
+then publishes a standalone database.
+
+`inspect_wal_archive(base_path, manifest, media_dirs)` is read-only.  It returns
+`(commit, commit_frame, first_missing_frame)`: the commit number selected from
+the verified contiguous frame prefix (1-based per SQLite commit mark, `0` for
+the base alone), the frame carrying that commit mark (`0` for the base), and the
+first manifest frame number with no qualifying copy (`None` when the prefix is
+complete).  Verified pages after the last commit mark are ignored.
+
+`restore_wal_archive(base_path, manifest, media_dirs, target_path,
+minimum_commit=..., expected_target_sha256=...)` recomputes the same state from
+the files actually present, re-checks the target's identity as it is now, and
+only publishes when the selected commit meets the minimum.  `expected_target_sha256`
+is the approved pre-existing target's SHA-256 (atomic replacement); `None`
+requires that the target does not exist.  The base, manifest and media are never
+modified, and temporary files are created and removed only beside the target.
+
+Media directories contain native WAL frames named `000001.frame`,
+`000002.frame`, ...; the same frame number may come from any directory.  The
+candidate is replayed by SQLite, checked with `PRAGMA integrity_check`, verified
+for the `refs`/`observations`/`receipts` shape `Enricher` reads, converted out of
+WAL mode, and published without companion `-wal`/`-shm` files.
+
+```python
+from pathlib import Path
+from recovery import WalRecoveryError, inspect_wal_archive, restore_wal_archive
+
+manifest = {'base_sha256': '...', 'wal_header_hex': '...', 'frames': ['...', ...]}
+base, target = Path('archive/base.db'), Path('matches.db')
+media = [Path('media-a'), Path('media-b')]
+
+print(inspect_wal_archive(base, manifest, media))       # (2, 8, None)
+try:
+    restore_wal_archive(base, manifest, media, target,
+                        minimum_commit=2,
+                        expected_target_sha256='...')     # approved old target
+except WalRecoveryError as error:
+    print(error.reason)          # base_mismatch, below_minimum, target_changed,
+                                 # invalid_database or publish_failed
+else:
+    print('published')           # Enricher may now open target
+```
+
+Invalid arguments or manifest format raise `ValueError`.  Other expected
+refusals carry `WalRecoveryError.reason`.  A base error is reported before the
+minimum-commit and target-identity decisions; a stale target fingerprint never
+lets this call overwrite the target.
+
 ## Run locally
 
 Requires Python 3.9+ with SQLite 3.24+ and the standard library. The inputs are synthetic SKU events in a temporary database. The tests also inject a SQLite receipt-write rejection after an earlier receipt insert and check that the whole revision rolls back.
@@ -46,6 +99,8 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -B recovery_demo.py
+.venv/bin/python -B recovery_scale_check.py   # Linux peak-RSS check
 ```
 
 Expected demonstration output:
@@ -53,3 +108,20 @@ Expected demonstration output:
 ```text
 a=unmatched->50 b=100->200 c=300 receipts=1,2 conflicting_id=rejected
 ```
+
+`recovery_demo.py` prints the recoverable point per media set, the refusal
+reasons, the values read back through `Enricher`, and the measured RSS delta:
+
+```text
+recoverable with media-1 only: (1, 3, 5)
+recoverable with both media:   (2, 8, None)
+media-1 only, minimum commit 2: below_minimum; target unchanged=True
+complete media, stale target:    target_changed; target unchanged=True
+enabled: commit=2 commit_frame=8 first_missing=None siblings=['matches.db']
+rates: a=Match(effective_from=0, price_cents=300) b=Match(effective_from=0, price_cents=300) receipts=[(1, 'a', 200), (2, 'b', 200), (3, 'a', 300), (4, 'b', 300)]
+after new fact: a=Match(effective_from=0, price_cents=350)
+source archive unchanged=True peak_rss_delta_kb=0
+```
+
+`recovery_scale_check.py` builds a base over 20 MiB, restores it in a fresh
+process, and asserts the peak RSS increment stays within 8 MiB.
