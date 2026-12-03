@@ -240,9 +240,116 @@ accepted as integers). The expected review refusals raise
 points keep their original on-disk layout and the legacy
 `corrections()` behavior unchanged.
 
+## Handing a subject over to another database
+
+A collection team can move a whole metering subject from one SQLite store to
+another while ordinary traffic keeps arriving at both ends, including replays
+and late events sent to the old address. `SubjectMove(source_path, target_path,
+move_id, subject)` registers a resumable handoff; all handoff state lives in
+the two databases, so a coordinator that exits can reconstruct the move with
+the same arguments and continue. A database may take part in at most eight
+handoffs, only one of them unfinished at a time, and it may only successfully
+import or export a subject once.
+
+- `prepare(*, limit=128)` pages at most `limit` candidate observations from
+  each database per call and returns `True` once a complete, consistent
+  candidate is staged. The candidate — observation identities, their matches
+  (including unmatched results) and every rate point — comes from one
+  committed source state, and the prepared data is invisible to the ordinary
+  entry points. New observations of the subject, or a change to its rates,
+  invalidate the candidate until preparation reaches ready again; replays,
+  same-value revisions and writes to other subjects do not.
+- `commit(*, on_boundary=None)` stops source acceptance and checks candidate
+  freshness inside the same source write boundary, then activates the target.
+  It returns the number of imported observations. A missing or stale candidate
+  raises `SubjectMoveError('not_ready')` and the source keeps serving. While
+  the outcome is undetermined, both ends refuse the subject with
+  `handoff_in_progress` (the call may be retried verbatim); other subjects are
+  unaffected on both databases.
+- If the target already owns an inbound observation id under another subject,
+  the commit raises `SubjectMoveError('id_conflict')` carrying one colliding
+  id in `.observation`. Nothing is installed, the local observation is kept,
+  the source resumes serving the subject and the target keeps refusing it.
+  Repeating the commit always reports the same conflict. After a success the
+  source refuses the subject with `not_owner`, while the target recognizes
+  replays of migrated ids and prices late, never-seen ids from the imported
+  rate card — without ever opening the source again.
+
+`on_boundary`, when given, is called with `'source_fenced'` after the source
+stop is committed but before the target has a result, and with
+`'target_active'` after the target is enabled and the source has recorded the
+export. Both notifications happen with no write transaction held, so the
+function may raise or the process may exit: reconstructing the `SubjectMove`
+and calling `commit()` again resumes the exact same handoff, returning the
+original count or the original conflict with no duplicate business writes.
+
+The final switch only swaps tables already materialized during preparation, so
+the measured commit window across both databases stays within 512 changed rows
+and 30,000 VDBE steps even for the 16,384-row scenario (see
+`subject_move_scale_check.py`). Stores that never use the move API keep their
+original on-disk layout.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from enrichment import Enricher, SubjectMove, SubjectMoveError
+
+with TemporaryDirectory() as tmp:
+    source_path, target_path = Path(tmp) / 'source.db', Path(tmp) / 'target.db'
+    source, target = Enricher(source_path), Enricher(target_path)
+    source.revise('meter', 0, 100)
+    source.observe('a', 'meter', 5)
+    target.revise('other', 0, 700)
+
+    move = SubjectMove(source_path, target_path, 'handoff-1', 'meter')
+    while not move.prepare():          # page the candidate until ready
+        pass
+
+    # A coordinator that dies while fenced leaves both ends refusing the
+    # subject; reconstructing the move and committing again resumes it.
+    def stop_after_fence(stage):
+        if stage == 'source_fenced':
+            raise RuntimeError('coordinator exiting at the fence')
+    try:
+        move.commit(on_boundary=stop_after_fence)
+    except RuntimeError:
+        imported = SubjectMove(source_path, target_path,
+                               'handoff-1', 'meter').commit()
+    print(imported)                                          # 1
+    print(target.observe('a', 'meter', 5))                  # Match(0, 100)
+    print(target.observe('late', 'meter', 9))               # Match(0, 100)
+    try:
+        source.observe('n', 'meter', 9)
+    except SubjectMoveError as error:
+        print(error.reason)                                  # not_owner
+
+    # After an id_conflict the *source* keeps serving the subject; the target
+    # still refuses it but its colliding local observation stays untouched.
+    second_src, second_tgt = Path(tmp) / 's2.db', Path(tmp) / 't2.db'
+    s2, t2 = Enricher(second_src), Enricher(second_tgt)
+    s2.revise('meter', 0, 100)
+    s2.observe('dup', 'meter', 4)
+    t2.revise('other', 0, 700)
+    t2.observe('dup', 'other', 4)                            # local id first
+    conflicted = SubjectMove(second_src, second_tgt, 'handoff-2', 'meter')
+    while not conflicted.prepare():
+        pass
+    try:
+        conflicted.commit()
+    except SubjectMoveError as error:
+        print(error.reason, error.observation)               # id_conflict dup
+    print(s2.observe('more', 'meter', 6))                    # Match(0, 100)
+```
+
+Invalid paths, move ids (1–32 ASCII letters, digits, `_` or `-`), subjects,
+and limits raise `ValueError` (booleans are not accepted as integers). The
+other expected refusals raise `SubjectMoveError` with a `.reason` of
+`move_conflict`, `not_owner`, `handoff_in_progress`, `not_ready` or
+`id_conflict`.
+
 ## Run locally
 
-Requires Python 3.9+ with SQLite 3.24+ and the standard library. The inputs are synthetic SKU events in a temporary database. The tests also inject a SQLite receipt-write rejection after an earlier receipt insert and check that the whole revision rolls back.
+Requires Python 3.9+ with SQLite 3.33+ and the standard library. The inputs are synthetic SKU events in a temporary database. The tests also inject a SQLite receipt-write rejection after an earlier receipt insert and check that the whole revision rolls back.
 
 ```sh
 python3 -m venv .venv
@@ -252,6 +359,9 @@ python3 -m venv .venv
 .venv/bin/python -B rate_plan_acceptance.py    # acceptance scenario 1, prints amounts/reasons
 .venv/bin/python -B rate_plan_scale_check.py   # 32k-event publish window cost
 .venv/bin/python -B retirement_acceptance.py   # cross-process review/retire/reclaim + space reclaimed
+.venv/bin/python -B subject_move_demo.py       # two-file handoff incl. fenced retry and id_conflict
+.venv/bin/python -B subject_move_acceptance.py # cross-process resume, collision and standalone target
+.venv/bin/python -B subject_move_scale_check.py # 16k-row handoff switch window cost
 .venv/bin/python -B recovery_demo.py
 .venv/bin/python -B recovery_scale_check.py   # Linux peak-RSS check
 ```

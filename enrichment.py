@@ -448,6 +448,62 @@ class Enricher:
             db.close()
 
     # ------------------------------------------------------------------
+    # Subject handoff gates (state lives in the lazily provisioned move tables)
+    # ------------------------------------------------------------------
+    def _has_move_schema(self, db):
+        names = {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        return 'subject_moves' in names
+
+    def _move_gate(self, db, subject):
+        """Return the refusal reason for this subject, or None when writes flow."""
+        if not self._has_move_schema(db):
+            return None
+        row = db.execute(
+            'SELECT state, role FROM subject_moves WHERE subject=? '
+            "ORDER BY CASE state WHEN 'done' THEN 0 ELSE 1 END LIMIT 1",
+            (subject,)).fetchone()
+        if row is None:
+            return None
+        state, role = row
+        if state in ('preparing', 'ready'):
+            if role == 'target':
+                return 'not_owner'
+            return None  # the source keeps accepting while merely preparing
+        if state in ('fenced', 'committing'):
+            return 'handoff_in_progress'
+        if state == 'conflict':
+            # A failed handoff restores the source as the serving owner, while
+            # the target must still refuse the subject it never adopted.
+            return None if role == 'source' else 'not_owner'
+        # A finished handoff: the source lost ownership, the target gained it.
+        return 'not_owner' if role == 'source' else None
+
+    def _record_move_collision(self, db, observation):
+        """A brand-new target observation may collide with an inbound move."""
+        if not self._has_move_schema(db):
+            return
+        # The inbound identity set is immutable once transferred; unlike the
+        # successor shadow it can never be overwritten by a local write.
+        active = db.execute(
+            "SELECT m.move_id FROM subject_moves m WHERE m.role='target' "
+            "AND m.state IN ('preparing','ready','fenced','committing') "
+            'AND EXISTS (SELECT 1 FROM move_stage_obs s WHERE s.move_id=m.move_id '
+            'AND s.observation=?) LIMIT 1', (observation,)).fetchone()
+        if active is not None:
+            db.execute(
+                'INSERT OR IGNORE INTO move_collisions (move_id, observation) VALUES (?,?)',
+                (active[0], observation))
+
+    def _next_obs_seq(self, db):
+        """High-water obs_seq including rows staged in an inbound shadow."""
+        value = db.execute('SELECT COALESCE(MAX(obs_seq),0) FROM observations').fetchone()[0]
+        for (table_name,) in db.execute('SELECT obs_table FROM move_shadows'):
+            value = max(value, db.execute(
+                'SELECT COALESCE(MAX(obs_seq),0) FROM %s' % table_name).fetchone()[0])
+        return value + 1
+
+    # ------------------------------------------------------------------
     # Original public entry points
     # ------------------------------------------------------------------
     def observe(self, observation, subject, tick):
@@ -455,6 +511,9 @@ class Enricher:
         _key(subject)
         _time(tick)
         with self._db(write=True) as db:
+            refusal = self._move_gate(db, subject)
+            if refusal is not None:
+                raise SubjectMoveError(refusal, 'subject handoff refuses this write')
             row = db.execute('SELECT subject, tick, matched_start, price FROM observations WHERE id=?',
                              (observation,)).fetchone()
             if row is not None:
@@ -464,8 +523,8 @@ class Enricher:
             selected = db.execute('SELECT start, price FROM refs WHERE subject=? AND start<=? '
                                   'ORDER BY start DESC LIMIT 1', (subject, tick)).fetchone()
             if self._has_rate_schema(db):
-                next_seq = db.execute(
-                    'SELECT COALESCE(MAX(obs_seq),0)+1 FROM observations').fetchone()[0]
+                next_seq = self._next_obs_seq(db) if self._has_move_schema(db) else \
+                    db.execute('SELECT COALESCE(MAX(obs_seq),0)+1 FROM observations').fetchone()[0]
                 db.execute('INSERT INTO observations '
                            '(id, subject, tick, matched_start, price, obs_seq) '
                            'VALUES (?,?,?,?,?,?)',
@@ -474,6 +533,7 @@ class Enricher:
                 db.execute('INSERT INTO observations '
                            '(id, subject, tick, matched_start, price) VALUES (?,?,?,?,?)',
                            (observation, subject, tick, *(selected or (None, None))))
+            self._record_move_collision(db, observation)
             price = selected[1] if selected else None
             period = self._sealed_period_for(db, tick)
             if period is not None:
@@ -486,6 +546,9 @@ class Enricher:
         if type(price_cents) is not int or not 0 <= price_cents < 2**63:
             raise ValueError('expected nonnegative 64-bit integer cents')
         with self._db(write=True) as db:
+            refusal = self._move_gate(db, subject)
+            if refusal is not None:
+                raise SubjectMoveError(refusal, 'subject handoff refuses this write')
             old_price = db.execute('SELECT price FROM refs WHERE subject=? AND start=?',
                                    (subject, start)).fetchone()
             if old_price == (price_cents,):
@@ -1351,3 +1414,852 @@ class Enricher:
                    'WHEN NEW.obs_seq IS NULL BEGIN UPDATE observations SET obs_seq='
                    '(SELECT COALESCE(MAX(obs_seq),0)+1 FROM observations) '
                    'WHERE id=NEW.id; END')
+
+
+# ----------------------------------------------------------------------
+# Subject handoff: resumable ownership transfer between two databases
+# ----------------------------------------------------------------------
+_MOVE_ID_PATTERN = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
+_MAX_MOVES_PER_DB = 8
+_MAX_MOVE_RATE_POINTS = 256
+_MAX_MOVE_OBSERVATIONS = 32768
+
+
+class SubjectMoveError(Exception):
+    def __init__(self, reason, detail='subject move cannot proceed', observation=None):
+        super().__init__('%s: %s' % (reason, detail))
+        self.reason = reason
+        self.observation = observation
+
+
+def _validate_move_inputs(source_path, target_path, move_id, subject):
+    for label, path in (('source_path', source_path), ('target_path', target_path)):
+        if not isinstance(path, (str, os.PathLike)):
+            raise ValueError('%s must be a string or path-like object' % label)
+    if not isinstance(move_id, str) or _MOVE_ID_PATTERN.fullmatch(move_id) is None:
+        raise ValueError('expected 1-32 character ASCII move id')
+    if not isinstance(subject, str) or not subject.strip():
+        raise ValueError('expected nonempty string subject')
+    if len(subject.encode('utf-8')) > 512:
+        raise ValueError('subject must be at most 512 UTF-8 bytes')
+
+
+class SubjectMove:
+    """A resumable handoff of one subject from a source store to a target.
+
+    All handoff state lives inside the two databases themselves, so a fresh
+    coordinator process can reopen the same move by reconstructing it with the
+    original arguments.  Ordinary :class:`Enricher` writes from other
+    processes keep flowing throughout, except for the moving subject.
+    """
+
+    def __init__(self, source_path, target_path, move_id, subject):
+        _validate_move_inputs(source_path, target_path, move_id, subject)
+        self.source_path = os.path.realpath(os.fspath(source_path))
+        self.target_path = os.path.realpath(os.fspath(target_path))
+        if self.source_path == self.target_path:
+            raise SubjectMoveError(
+                'move_conflict', 'source and target must be different database files')
+        if not os.path.isfile(self.source_path) or not os.path.isfile(self.target_path):
+            raise ValueError('both paths must point at existing SQLite database files')
+        self.move_id = move_id
+        self.subject = subject
+        # Move ids may contain '-' which is illegal inside unquoted trigger or
+        # table names; the hex form keeps every generated identifier valid and
+        # unique while the original id stays the durable key in the tables.
+        self._suffix = move_id.encode('ascii').hex()
+        # Measurement window of the most recent commit() call, summed over
+        # every SQLite connection it opened on both databases.
+        self.last_commit_changes = 0
+        self.last_commit_statements = 0
+        self.last_commit_steps = 0
+        self._register()
+
+    # ------------------------------------------------------------------
+    # Connection helpers
+    # ------------------------------------------------------------------
+    def _connect(self, path):
+        return sqlite3.connect(path, timeout=10, isolation_level=None)
+
+    @contextmanager
+    def _write(self, path):
+        db = self._connect(path)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    @contextmanager
+    def _metered(self, path, totals):
+        db = self._connect(path)
+        statements = []
+        steps = [0]
+        db.set_trace_callback(statements.append)
+        db.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1), 128)
+        base_changes = db.total_changes
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            totals['changes'] += db.total_changes - base_changes
+            totals['statements'] += len(statements)
+            totals['steps'] += steps[0] * 128
+            db.set_progress_handler(None, 0)
+            db.set_trace_callback(None)
+            db.close()
+
+    # ------------------------------------------------------------------
+    # Schema and registration
+    # ------------------------------------------------------------------
+    def _assert_store(self, db, path):
+        names = {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        for required in ('refs', 'observations'):
+            if required not in names:
+                raise ValueError('%s is not an enrichment database' % path)
+
+    def _ensure_move_schema(self, db):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subject_moves'")\
+                .fetchone() is not None:
+            return
+        db.execute('CREATE TABLE subject_moves (move_id TEXT PRIMARY KEY, role TEXT NOT NULL, '
+                   "subject TEXT NOT NULL, state TEXT NOT NULL, created_seq INTEGER NOT NULL, "
+                   'imported_count INTEGER)')
+        db.execute('CREATE INDEX subject_moves_subject ON subject_moves (subject, state)')
+        db.execute('CREATE TABLE move_progress (move_id TEXT PRIMARY KEY, based INTEGER NOT NULL, '
+                   'obs_base INTEGER NOT NULL, ref_base INTEGER NOT NULL, '
+                   'obs_cursor TEXT, ref_cursor TEXT, target_cursor TEXT, '
+                   'transfer_cursor TEXT, transfer_done INTEGER NOT NULL DEFAULT 0, '
+                   'generation INTEGER NOT NULL DEFAULT 0, '
+                   'merged INTEGER NOT NULL, ready INTEGER NOT NULL)')
+        db.execute('CREATE TABLE move_watermarks (subject TEXT PRIMARY KEY, '
+                   'obs_watermark INTEGER NOT NULL, ref_watermark INTEGER NOT NULL)')
+        db.execute('CREATE TABLE move_stage_obs (move_id TEXT NOT NULL, observation TEXT NOT NULL, '
+                   'tick INTEGER NOT NULL, matched_start INTEGER, price INTEGER, '
+                   'PRIMARY KEY (move_id, observation))')
+        db.execute('CREATE INDEX move_stage_obs_id ON move_stage_obs (move_id, observation)')
+        db.execute('CREATE TABLE move_stage_refs (move_id TEXT NOT NULL, start INTEGER NOT NULL, '
+                   'price INTEGER NOT NULL, PRIMARY KEY (move_id, start))')
+        db.execute('CREATE TABLE move_collisions (move_id TEXT NOT NULL, observation TEXT NOT NULL, '
+                   'PRIMARY KEY (move_id, observation))')
+        db.execute('CREATE TABLE move_shadows (move_id TEXT PRIMARY KEY, '
+                   'obs_table TEXT NOT NULL, refs_table TEXT NOT NULL)')
+
+    def _install_watermark_triggers(self, db):
+        subject_literal = self._sql_literal(self.subject)
+        # Persistent triggers: every helper opens a short-lived connection, so
+        # TEMP triggers would not survive between calls.  An upsert that hits
+        # the (subject, start) primary key fires AFTER UPDATE rather than AFTER
+        # INSERT, so a same-point repricing needs its own trigger.
+        db.execute('DROP TRIGGER IF EXISTS move_obs_wm_%s' % self._suffix)
+        db.execute('DROP TRIGGER IF EXISTS move_ref_wm_%s' % self._suffix)
+        db.execute('DROP TRIGGER IF EXISTS move_ref_upd_wm_%s' % self._suffix)
+        db.execute(
+            'CREATE TRIGGER move_obs_wm_%s AFTER INSERT ON observations '
+            'WHEN NEW.subject=%s BEGIN INSERT INTO move_watermarks (subject, obs_watermark, '
+            'ref_watermark) VALUES (%s, 1, 0) ON CONFLICT(subject) DO UPDATE SET '
+            'obs_watermark=obs_watermark+1; END' % (self._suffix, subject_literal, subject_literal))
+        db.execute(
+            'CREATE TRIGGER move_ref_wm_%s AFTER INSERT ON refs '
+            'WHEN NEW.subject=%s BEGIN INSERT INTO move_watermarks (subject, obs_watermark, '
+            'ref_watermark) VALUES (%s, 0, 1) ON CONFLICT(subject) DO UPDATE SET '
+            'ref_watermark=ref_watermark+1; END' % (self._suffix, subject_literal, subject_literal))
+        db.execute(
+            'CREATE TRIGGER move_ref_upd_wm_%s AFTER UPDATE OF price ON refs '
+            'WHEN NEW.subject=%s BEGIN INSERT INTO move_watermarks (subject, obs_watermark, '
+            'ref_watermark) VALUES (%s, 0, 1) ON CONFLICT(subject) DO UPDATE SET '
+            'ref_watermark=ref_watermark+1; END' % (self._suffix, subject_literal, subject_literal))
+
+    @staticmethod
+    def _sql_literal(value):
+        return "'%s'" % value.replace("'", "''")
+
+    def _baselines(self, db):
+        row = db.execute('SELECT obs_watermark, ref_watermark FROM move_watermarks WHERE subject=?',
+                         (self.subject,)).fetchone()
+        if row is None:
+            obs_count = db.execute(
+                'SELECT COUNT(*) FROM observations WHERE subject=?', (self.subject,)).fetchone()[0]
+            ref_count = db.execute(
+                'SELECT COUNT(*) FROM refs WHERE subject=?', (self.subject,)).fetchone()[0]
+            db.execute('INSERT INTO move_watermarks (subject, obs_watermark, ref_watermark) '
+                       'VALUES (?,?,?)', (self.subject, obs_count, ref_count))
+            return obs_count, ref_count
+        return row
+
+    def _current_watermarks(self, db):
+        row = db.execute('SELECT obs_watermark, ref_watermark FROM move_watermarks WHERE subject=?',
+                         (self.subject,)).fetchone()
+        return (0, 0) if row is None else row
+
+    def _registration_conflicts(self, db, role):
+        rows = db.execute('SELECT move_id, role, state FROM subject_moves').fetchall()
+        if len(rows) >= _MAX_MOVES_PER_DB:
+            return 'move_conflict'
+        for other_id, other_role, state in rows:
+            if other_id == self.move_id:
+                continue
+            if state not in ('done', 'conflict'):
+                return 'move_conflict'
+            # A database may only succeed once in each direction.
+            if other_role == role and state == 'done':
+                return 'move_conflict'
+        if role == 'target':
+            if db.execute('SELECT 1 FROM observations WHERE subject=? LIMIT 1',
+                          (self.subject,)).fetchone() is not None:
+                return 'move_conflict'
+            if db.execute('SELECT 1 FROM refs WHERE subject=? LIMIT 1',
+                          (self.subject,)).fetchone() is not None:
+                return 'move_conflict'
+        # No unfinished period close, no unfinished rate plan, no sealed period.
+        if db.execute("SELECT 1 FROM periods WHERE state='exporting' LIMIT 1").fetchone() is not None:
+            return 'move_conflict'
+        if db.execute("SELECT 1 FROM periods WHERE state='sealed' LIMIT 1").fetchone() is not None:
+            return 'move_conflict'
+        if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rate_plans'")\
+                .fetchone() is not None:
+            if db.execute(
+                    "SELECT 1 FROM rate_plans WHERE state IN ('preparing','ready') LIMIT 1")\
+                    .fetchone() is not None:
+                return 'move_conflict'
+        return None
+
+    def _register(self):
+        source_inserted = False
+        with self._write(self.source_path) as db:
+            self._assert_store(db, self.source_path)
+            existing = db.execute(
+                'SELECT role, subject, state FROM subject_moves WHERE move_id=?',
+                (self.move_id,)).fetchone() \
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subject_moves'")\
+                .fetchone() is not None else None
+            if existing is not None:
+                role, subject, _state = existing
+                if role != 'source' or subject != self.subject:
+                    raise SubjectMoveError(
+                        'move_conflict', 'move id is already registered with other arguments')
+                return  # resume: registration already happened
+            self._ensure_move_schema(db)
+            conflict = self._registration_conflicts(db, 'source')
+            if conflict is not None:
+                raise SubjectMoveError(conflict, 'source database cannot take this handoff')
+            created = db.execute('SELECT COALESCE(MAX(created_seq),0)+1 FROM subject_moves').fetchone()[0]
+            db.execute('INSERT INTO subject_moves (move_id, role, subject, state, created_seq) '
+                       "VALUES (?, 'source', ?, 'preparing', ?)",
+                       (self.move_id, self.subject, created))
+            db.execute('INSERT INTO move_progress (move_id, based, obs_base, ref_base, '
+                       'obs_cursor, ref_cursor, target_cursor, merged, ready) '
+                       "VALUES (?, 0, 0, 0, NULL, NULL, NULL, 0, 0)", (self.move_id,))
+            self._baselines(db)
+            self._install_watermark_triggers(db)
+            source_inserted = True
+        try:
+            with self._write(self.target_path) as db:
+                self._assert_store(db, self.target_path)
+                existing = db.execute(
+                    'SELECT role, subject, state FROM subject_moves WHERE move_id=?',
+                    (self.move_id,)).fetchone() \
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subject_moves'")\
+                    .fetchone() is not None else None
+                if existing is not None:
+                    role, subject, _state = existing
+                    if role != 'target' or subject != self.subject:
+                        raise SubjectMoveError(
+                            'move_conflict', 'move id is already registered with other arguments')
+                    return
+                self._ensure_move_schema(db)
+                conflict = self._registration_conflicts(db, 'target')
+                if conflict is not None:
+                    raise SubjectMoveError(conflict, 'target database cannot take this handoff')
+                created = db.execute(
+                    'SELECT COALESCE(MAX(created_seq),0)+1 FROM subject_moves').fetchone()[0]
+                db.execute('INSERT INTO subject_moves (move_id, role, subject, state, created_seq) '
+                           "VALUES (?, 'target', ?, 'preparing', ?)",
+                       (self.move_id, self.subject, created))
+                db.execute('INSERT INTO move_progress (move_id, based, obs_base, ref_base, '
+                           'obs_cursor, ref_cursor, target_cursor, merged, ready) '
+                           "VALUES (?, 0, 0, 0, NULL, NULL, NULL, 0, 0)", (self.move_id,))
+        except Exception:
+            if source_inserted:
+                # Roll back the source-side registration so a corrected retry
+                # starts from the same clean eligibility picture.  When this
+                # was the only move on the database, the whole private schema
+                # is removed and the store keeps its original on-disk layout.
+                with self._write(self.source_path) as db:
+                    db.execute('DELETE FROM subject_moves WHERE move_id=?', (self.move_id,))
+                    db.execute('DELETE FROM move_progress WHERE move_id=?', (self.move_id,))
+                    db.execute('DELETE FROM move_watermarks WHERE subject=?', (self.subject,))
+                    db.execute('DROP TRIGGER IF EXISTS move_obs_wm_%s' % self._suffix)
+                    db.execute('DROP TRIGGER IF EXISTS move_ref_wm_%s' % self._suffix)
+                    db.execute('DROP TRIGGER IF EXISTS move_ref_upd_wm_%s' % self._suffix)
+                    if db.execute('SELECT COUNT(*) FROM subject_moves').fetchone()[0] == 0:
+                        for table in ('subject_moves', 'move_progress', 'move_watermarks',
+                                      'move_stage_obs', 'move_stage_refs', 'move_collisions',
+                                      'move_shadows'):
+                            db.execute('DROP TABLE IF EXISTS %s' % table)
+            raise
+
+    # ------------------------------------------------------------------
+    # Private object names on the target
+    # ------------------------------------------------------------------
+    def _obs_shadow(self):
+        return 'move_obs_sh_%s' % self._suffix
+
+    def _refs_shadow(self):
+        return 'move_refs_sh_%s' % self._suffix
+
+    def _drop_target_private(self, db):
+        db.execute('DROP TABLE IF EXISTS %s' % self._obs_shadow())
+        db.execute('DROP TABLE IF EXISTS %s' % self._refs_shadow())
+        db.execute('DROP TABLE IF EXISTS move_obs_old_%s' % self._suffix)
+        db.execute('DROP TABLE IF EXISTS move_refs_old_%s' % self._suffix)
+        for trigger in ('move_obs_mirror_%s' % self._suffix,
+                        'move_obs_upd_mirror_%s' % self._suffix,
+                        'move_refs_mirror_%s' % self._suffix,
+                        'move_refs_upd_mirror_%s' % self._suffix):
+            db.execute('DROP TRIGGER IF EXISTS %s' % trigger)
+        db.execute('DELETE FROM move_stage_obs WHERE move_id=?', (self.move_id,))
+        db.execute('DELETE FROM move_stage_refs WHERE move_id=?', (self.move_id,))
+        db.execute('DELETE FROM move_collisions WHERE move_id=?', (self.move_id,))
+        db.execute('DELETE FROM move_shadows WHERE move_id=?', (self.move_id,))
+        db.execute('DELETE FROM move_progress WHERE move_id=?', (self.move_id,))
+
+    def _reset_source_progress(self, db):
+        db.execute('DELETE FROM move_stage_obs WHERE move_id=?', (self.move_id,))
+        db.execute('DELETE FROM move_stage_refs WHERE move_id=?', (self.move_id,))
+        db.execute(
+            "UPDATE subject_moves SET state='preparing', imported_count=NULL WHERE move_id=?",
+            (self.move_id,))
+        db.execute(
+            "UPDATE move_progress SET based=0, obs_base=?, ref_base=?, obs_cursor=NULL, "
+            'ref_cursor=NULL, target_cursor=NULL, transfer_cursor=NULL, transfer_done=0, '
+            'generation=generation+1, merged=0, ready=0 WHERE move_id=?',
+            (*self._current_watermarks(db), self.move_id))
+
+    def _reset_target_progress(self, db, generation=0):
+        self._drop_target_private(db)
+        db.execute(
+            "UPDATE subject_moves SET state='preparing', imported_count=NULL WHERE move_id=?",
+            (self.move_id,))
+        db.execute('INSERT INTO move_progress (move_id, based, obs_base, ref_base, '
+                   'obs_cursor, ref_cursor, target_cursor, transfer_cursor, transfer_done, '
+                   'generation, merged, ready) '
+                   "VALUES (?, 0, 0, 0, NULL, NULL, NULL, NULL, 0, ?, 0, 0)",
+                   (self.move_id, generation))
+
+    # ------------------------------------------------------------------
+    # Preparation
+    # ------------------------------------------------------------------
+    def prepare(self, *, limit=128):
+        if type(limit) is not int or not 1 <= limit <= 128:
+            raise ValueError('expected integer limit between 1 and 128')
+        with self._write(self.source_path) as db:
+            state = db.execute('SELECT state FROM subject_moves WHERE move_id=?',
+                               (self.move_id,)).fetchone()[0]
+            if state not in ('preparing', 'ready'):
+                return False
+            if self._source_drifted(db):
+                self._reset_source_progress(db)
+                state = 'preparing'
+            if state == 'preparing':
+                self._page_source(db, limit)
+            source_ready = state == 'ready' or self._maybe_ready_source(db)
+            source_generation = db.execute(
+                'SELECT generation FROM move_progress WHERE move_id=?',
+                (self.move_id,)).fetchone()[0]
+        with self._write(self.target_path) as db:
+            state = db.execute('SELECT state FROM subject_moves WHERE move_id=?',
+                               (self.move_id,)).fetchone()[0]
+            if state not in ('preparing', 'ready'):
+                return False
+            progress = db.execute(
+                'SELECT based, merged, ready, target_cursor, transfer_done, generation '
+                'FROM move_progress WHERE move_id=?', (self.move_id,)).fetchone()
+            based, merged, ready_flag, target_cursor, transfer_done, target_generation = progress
+            # A drift reset on the source bumps its generation; every target
+            # artifact built from the old candidate must be torn down, even
+            # when the source has already reached ready again by this call.
+            if target_generation != source_generation or (
+                    not source_ready and (merged or ready_flag)):
+                self._reset_target_progress(db, source_generation)
+                based = merged = ready_flag = False
+                target_cursor = None
+                transfer_done = False
+            if not based:
+                self._build_shadows(db)
+            if target_cursor != 'done':
+                self._page_target(db, limit)
+            if source_ready and not transfer_done:
+                self._transfer_candidate(db, limit)
+            target_ready = self._maybe_ready_target(db, source_ready)
+        return bool(source_ready and target_ready)
+
+    def _transfer_candidate(self, db, limit):
+        """Copy one bounded page of the source candidate into the target.
+
+        The page is read through its own short-lived source connection while
+        the target write transaction stays open, so no cross-database locking
+        is held after the call.  Retries use INSERT OR REPLACE, making every
+        page idempotent.
+        """
+        cursor = db.execute(
+            'SELECT transfer_cursor FROM move_progress WHERE move_id=?',
+            (self.move_id,)).fetchone()[0]
+        reader = self._connect(self.source_path)
+        try:
+            reader.execute('BEGIN')
+            if cursor is None:
+                batch = reader.execute(
+                    'SELECT observation, tick, matched_start, price FROM move_stage_obs '
+                    'WHERE move_id=? ORDER BY observation LIMIT ?',
+                    (self.move_id, limit)).fetchall()
+            else:
+                batch = reader.execute(
+                    'SELECT observation, tick, matched_start, price FROM move_stage_obs '
+                    'WHERE move_id=? AND observation>? ORDER BY observation LIMIT ?',
+                    (self.move_id, cursor, limit)).fetchall()
+            if batch:
+                db.executemany(
+                    'INSERT OR REPLACE INTO move_stage_obs '
+                    '(move_id, observation, tick, matched_start, price) VALUES (?,?,?,?,?)',
+                    [(self.move_id, *row) for row in batch])
+                db.execute('UPDATE move_progress SET transfer_cursor=? WHERE move_id=?',
+                           (batch[-1][0], self.move_id))
+                return
+            refs = reader.execute(
+                'SELECT start, price FROM move_stage_refs WHERE move_id=?',
+                (self.move_id,)).fetchall()
+        finally:
+            reader.close()
+        db.execute('DELETE FROM move_stage_refs WHERE move_id=?', (self.move_id,))
+        db.executemany(
+            'INSERT INTO move_stage_refs (move_id, start, price) VALUES (?,?,?)',
+            [(self.move_id, *row) for row in refs])
+        db.execute('UPDATE move_progress SET transfer_done=1 WHERE move_id=?',
+                   (self.move_id,))
+
+    def _source_drifted(self, db):
+        row = db.execute(
+            'SELECT p.based, p.obs_base, p.ref_base, p.ready FROM move_progress p '
+            'JOIN subject_moves m ON m.move_id=p.move_id WHERE p.move_id=?',
+            (self.move_id,)).fetchone()
+        if row is None or not row[0]:
+            return False
+        based, obs_base, ref_base, ready_flag = row
+        obs_now, ref_now = self._current_watermarks(db)
+        return obs_now != obs_base or ref_now != ref_base
+
+    def _page_source(self, db, limit):
+        progress = db.execute(
+            'SELECT based, obs_cursor, ref_cursor FROM move_progress WHERE move_id=?',
+            (self.move_id,)).fetchone()
+        if not progress[0]:
+            obs_base, ref_base = self._current_watermarks(db)
+            db.execute('UPDATE move_progress SET based=1, obs_base=?, ref_base=? WHERE move_id=?',
+                       (obs_base, ref_base, self.move_id))
+            cursor = None
+        else:
+            cursor = progress[1]
+        query = ('SELECT id, tick, matched_start, price FROM observations '
+                 'WHERE subject=?')
+        args = [self.subject]
+        if cursor is not None:
+            query += ' AND id>?'
+            args.append(cursor)
+        query += ' ORDER BY id LIMIT ?'
+        args.append(limit)
+        batch = db.execute(query, args).fetchall()
+        if batch:
+            overlong = next((row for row in batch
+                             if len(row[0].encode('utf-8')) > 512), None)
+            if overlong is not None:
+                raise SubjectMoveError(
+                    'move_conflict',
+                    'observation ids must be at most 512 UTF-8 bytes')
+            db.executemany(
+                'INSERT INTO move_stage_obs (move_id, observation, tick, matched_start, price) '
+                'VALUES (?,?,?,?,?) ON CONFLICT(move_id, observation) DO UPDATE SET '
+                'tick=excluded.tick, matched_start=excluded.matched_start, price=excluded.price',
+                [(self.move_id, *row) for row in batch])
+            db.execute('UPDATE move_progress SET obs_cursor=? WHERE move_id=?',
+                       (batch[-1][0], self.move_id))
+            return
+        # Observation page finished: refresh the (small) reference card.
+        refs = db.execute('SELECT start, price FROM refs WHERE subject=? ORDER BY start',
+                          (self.subject,)).fetchall()
+        if len(refs) > _MAX_MOVE_RATE_POINTS:
+            raise SubjectMoveError('move_conflict',
+                                   'subject has more than %d rate points' % _MAX_MOVE_RATE_POINTS)
+        count = db.execute(
+            'SELECT COUNT(*) FROM move_stage_obs WHERE move_id=?', (self.move_id,)).fetchone()[0]
+        if count > _MAX_MOVE_OBSERVATIONS:
+            raise SubjectMoveError('move_conflict',
+                                   'database exceeds the %d observation deployment limit'
+                                   % _MAX_MOVE_OBSERVATIONS)
+        db.execute('DELETE FROM move_stage_refs WHERE move_id=?', (self.move_id,))
+        db.executemany('INSERT INTO move_stage_refs (move_id, start, price) VALUES (?,?,?)',
+                       [(self.move_id, *row) for row in refs])
+        db.execute('UPDATE move_progress SET ref_cursor=? WHERE move_id=?',
+                       ('done', self.move_id))
+
+    def _maybe_ready_source(self, db):
+        row = db.execute(
+            'SELECT p.obs_cursor, p.ref_cursor, p.ready FROM move_progress p '
+            'WHERE p.move_id=?', (self.move_id,)).fetchone()
+        if row is None or row[1] != 'done':
+            return False
+        # Freshness re-check inside this committed boundary: the whole
+        # candidate (identities, matches, rate points) comes from one state.
+        obs_now, ref_now = self._current_watermarks(db)
+        base = db.execute('SELECT obs_base, ref_base FROM move_progress WHERE move_id=?',
+                          (self.move_id,)).fetchone()
+        if (obs_now, ref_now) != base:
+            self._reset_source_progress(db)
+            return False
+        if not row[2]:
+            db.execute("UPDATE move_progress SET ready=1 WHERE move_id=?", (self.move_id,))
+            db.execute("UPDATE subject_moves SET state='ready' WHERE move_id=?", (self.move_id,))
+        return True
+
+    def _has_obs_seq(self, db):
+        return 'obs_seq' in {row[1] for row in db.execute('PRAGMA table_info(observations)')}
+
+    @staticmethod
+    def _has_rate_schema(db):
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rate_plans'")\
+            .fetchone() is not None
+
+    def _build_shadows(self, db):
+        columns = {row[1] for row in db.execute('PRAGMA table_info(observations)')}
+        seq = 'obs_seq INTEGER' if 'obs_seq' in columns else ''
+        db.execute('CREATE TABLE %s (id TEXT PRIMARY KEY, subject TEXT NOT NULL, '
+                   'tick INTEGER NOT NULL, matched_start INTEGER, price INTEGER%s)'
+                   % (self._obs_shadow(), ', ' + seq if seq else ''))
+        db.execute('CREATE INDEX %s_time ON %s (subject, tick, id)'
+                   % (self._obs_shadow(), self._obs_shadow()))
+        if 'obs_seq' in columns:
+            # Built during the (unmeasured) preparation window so the swapped-in
+            # live table stays fully indexed without paying the cost at commit.
+            db.execute('CREATE INDEX %s_obs_seq ON %s (obs_seq)'
+                       % (self._obs_shadow(), self._obs_shadow()))
+        db.execute('CREATE TABLE %s (subject TEXT, start INTEGER, price INTEGER NOT NULL, '
+                   'PRIMARY KEY (subject, start))' % self._refs_shadow())
+        # Mirror every ordinary live write so the shadow stays the exact
+        # successor state while the handoff is being prepared.  The WHEN
+        # guards keep a local write from replacing an inbound identity that
+        # shares the same observation id (that case is a collision instead).
+        seq_insert = ', NEW.obs_seq' if 'obs_seq' in columns else ''
+        seq_update = (', obs_seq=excluded.obs_seq' if 'obs_seq' in columns else '')
+        id_literal = self._sql_literal(self.move_id)
+        # Explicit ON CONFLICT clauses are required inside these triggers:
+        # INSERT OR REPLACE silently loses its REPLACE resolution when the
+        # triggering statement is itself an upsert that hit a conflict.
+        db.execute('CREATE TRIGGER move_obs_mirror_%s AFTER INSERT ON observations '
+                   'WHEN NOT EXISTS (SELECT 1 FROM move_stage_obs WHERE move_id=%s '
+                   'AND observation=NEW.id) BEGIN '
+                   'INSERT INTO %s VALUES (NEW.id, NEW.subject, NEW.tick, '
+                   'NEW.matched_start, NEW.price%s) ON CONFLICT(id) DO UPDATE SET '
+                   'subject=excluded.subject, tick=excluded.tick, '
+                   'matched_start=excluded.matched_start, price=excluded.price%s; END'
+                   % (self._suffix, id_literal, self._obs_shadow(), seq_insert, seq_update))
+        db.execute('CREATE TRIGGER move_obs_upd_mirror_%s AFTER UPDATE ON observations '
+                   'WHEN NOT EXISTS (SELECT 1 FROM move_stage_obs WHERE move_id=%s '
+                   'AND observation=NEW.id) BEGIN '
+                   'INSERT INTO %s VALUES (NEW.id, NEW.subject, NEW.tick, '
+                   'NEW.matched_start, NEW.price%s) ON CONFLICT(id) DO UPDATE SET '
+                   'subject=excluded.subject, tick=excluded.tick, '
+                   'matched_start=excluded.matched_start, price=excluded.price%s; END'
+                   % (self._suffix, id_literal, self._obs_shadow(), seq_insert, seq_update))
+        db.execute('CREATE TRIGGER move_refs_mirror_%s AFTER INSERT ON refs BEGIN '
+                   'INSERT INTO %s VALUES (NEW.subject, NEW.start, NEW.price) '
+                   'ON CONFLICT(subject,start) DO UPDATE SET price=excluded.price; END'
+                   % (self._suffix, self._refs_shadow()))
+        db.execute('CREATE TRIGGER move_refs_upd_mirror_%s AFTER UPDATE OF price ON refs BEGIN '
+                   'INSERT INTO %s VALUES (NEW.subject, NEW.start, NEW.price) '
+                   'ON CONFLICT(subject,start) DO UPDATE SET price=excluded.price; END'
+                   % (self._suffix, self._refs_shadow()))
+        db.execute('INSERT INTO move_shadows (move_id, obs_table, refs_table) VALUES (?,?,?)',
+                   (self.move_id, self._obs_shadow(), self._refs_shadow()))
+        db.execute('UPDATE move_progress SET based=1 WHERE move_id=?', (self.move_id,))
+
+    def _page_target(self, db, limit):
+        cursor = db.execute('SELECT target_cursor FROM move_progress WHERE move_id=?',
+                            (self.move_id,)).fetchone()[0]
+        query = 'SELECT id, subject, tick, matched_start, price'
+        if self._has_obs_seq(db):
+            query += ', obs_seq'
+        query += ' FROM observations'
+        args = []
+        if cursor is not None:
+            query += ' WHERE id>?'
+            args.append(cursor)
+        query += ' ORDER BY id LIMIT ?'
+        args.append(limit)
+        batch = db.execute(query, args).fetchall()
+        if batch:
+            placeholders = ', '.join('?' for _ in batch[0])
+            db.executemany('INSERT OR REPLACE INTO %s VALUES (%s)'
+                           % (self._obs_shadow(), placeholders), batch)
+            db.execute('UPDATE move_progress SET target_cursor=? WHERE move_id=?',
+                       (batch[-1][0], self.move_id))
+        else:
+            # Empty fetch (including an initially empty live table): paging is
+            # complete; the mirror triggers cover everything committed later.
+            db.execute("UPDATE move_progress SET target_cursor='done' WHERE move_id=?",
+                       (self.move_id,))
+
+    def _maybe_ready_target(self, db, source_ready):
+        row = db.execute(
+            'SELECT target_cursor, transfer_done, merged, ready FROM move_progress '
+            'WHERE move_id=?', (self.move_id,)).fetchone()
+        if row is None:
+            return False
+        target_cursor, transfer_done, merged, ready_flag = row
+        if target_cursor != 'done' or not transfer_done:
+            return False
+        if not merged:
+            self._merge_candidate(db)
+        if not ready_flag and source_ready:
+            db.execute("UPDATE move_progress SET ready=1 WHERE move_id=?", (self.move_id,))
+            db.execute("UPDATE subject_moves SET state='ready' WHERE move_id=?", (self.move_id,))
+            return True
+        return bool(ready_flag and source_ready)
+
+    def _merge_candidate(self, db):
+        # Copy the source rate card wholesale (at most 256 points).
+        db.execute('INSERT OR REPLACE INTO %s (subject, start, price) '
+                   "SELECT ?, start, price FROM move_stage_refs WHERE move_id=?"
+                   % self._refs_shadow(), (self.subject, self.move_id))
+        # Authoritative collision set: anything inbound that the local live
+        # table already owns under another subject.
+        db.execute('INSERT OR IGNORE INTO move_collisions (move_id, observation) '
+                   'SELECT s.move_id, s.observation FROM move_stage_obs s '
+                   'JOIN observations o ON o.id=s.observation WHERE s.move_id=?',
+                   (self.move_id,))
+        inbound = db.execute(
+            'SELECT COUNT(*) FROM move_stage_obs s WHERE s.move_id=? AND NOT EXISTS ('
+            'SELECT 1 FROM move_collisions c WHERE c.move_id=s.move_id '
+            'AND c.observation=s.observation)', (self.move_id,)).fetchone()[0]
+        local = db.execute('SELECT COUNT(*) FROM observations').fetchone()[0]
+        if local + inbound > _MAX_MOVE_OBSERVATIONS:
+            raise SubjectMoveError(
+                'move_conflict',
+                'target would exceed the %d observation deployment limit'
+                % _MAX_MOVE_OBSERVATIONS)
+        if self._has_obs_seq(db):
+            db.execute(
+                'INSERT INTO %s (id, subject, tick, matched_start, price, obs_seq) '
+                'SELECT s.observation, ?, s.tick, s.matched_start, s.price, '
+                '(SELECT COALESCE(MAX(obs_seq),0) FROM %s) '
+                '+ ROW_NUMBER() OVER (ORDER BY s.observation) '
+                'FROM move_stage_obs s WHERE s.move_id=? AND NOT EXISTS ('
+                'SELECT 1 FROM move_collisions c WHERE c.move_id=s.move_id '
+                'AND c.observation=s.observation)'
+                % (self._obs_shadow(), self._obs_shadow()),
+                (self.subject, self.move_id))
+        else:
+            db.execute(
+                'INSERT INTO %s (id, subject, tick, matched_start, price) '
+                'SELECT s.observation, ?, s.tick, s.matched_start, s.price '
+                'FROM move_stage_obs s WHERE s.move_id=? AND NOT EXISTS ('
+                'SELECT 1 FROM move_collisions c WHERE c.move_id=s.move_id '
+                'AND c.observation=s.observation)'
+                % self._obs_shadow(), (self.subject, self.move_id))
+        imported = inbound
+        db.execute('UPDATE subject_moves SET imported_count=? WHERE move_id=?',
+                   (imported, self.move_id))
+        db.execute('UPDATE move_progress SET merged=1 WHERE move_id=?', (self.move_id,))
+
+    # ------------------------------------------------------------------
+    # Commit
+    # ------------------------------------------------------------------
+    def commit(self, *, on_boundary=None):
+        if on_boundary is not None and not callable(on_boundary):
+            raise ValueError('on_boundary must be callable or None')
+        totals = {'changes': 0, 'statements': 0, 'steps': 0}
+
+        with self._metered(self.target_path, totals) as db:
+            tstate = db.execute('SELECT state FROM subject_moves WHERE move_id=?',
+                                (self.move_id,)).fetchone()[0]
+            tready = db.execute(
+                'SELECT ready FROM move_progress WHERE move_id=?',
+                (self.move_id,)).fetchone()[0]
+        with self._metered(self.source_path, totals) as db:
+            sstate = db.execute('SELECT state FROM subject_moves WHERE move_id=?',
+                                (self.move_id,)).fetchone()[0]
+            if sstate == 'done':
+                result = db.execute(
+                    'SELECT imported_count FROM subject_moves WHERE move_id=?',
+                    (self.move_id,)).fetchone()[0]
+                self._record_window(totals)
+                return result
+            if sstate == 'conflict':
+                pass  # the target row remembers the exact collision id
+            elif sstate == 'preparing':
+                raise SubjectMoveError('not_ready', 'no complete valid candidate is ready')
+            elif sstate == 'ready':
+                # The target must hold a complete candidate too; otherwise the
+                # source stays open and the caller simply prepares further.
+                if tstate != 'ready' or not tready:
+                    raise SubjectMoveError(
+                        'not_ready', 'the target candidate is not fully prepared')
+                # Fence + freshness check inside the same source write
+                # boundary: once this commits, the source accepts nothing more
+                # for the subject and the candidate cannot have gone stale.
+                obs_now, ref_now = self._current_watermarks(db)
+                base = db.execute(
+                    'SELECT obs_base, ref_base FROM move_progress WHERE move_id=?',
+                    (self.move_id,)).fetchone()
+                if (obs_now, ref_now) != base:
+                    raise SubjectMoveError('not_ready', 'the prepared candidate is stale')
+                db.execute("UPDATE subject_moves SET state='fenced' WHERE move_id=?",
+                           (self.move_id,))
+                fenced_now = True
+            else:  # fenced / committing: resume an earlier boundary
+                fenced_now = False
+        with self._metered(self.target_path, totals) as db:
+            current_tstate = db.execute(
+                'SELECT state FROM subject_moves WHERE move_id=?',
+                (self.move_id,)).fetchone()[0]
+            if current_tstate == 'ready':
+                db.execute("UPDATE subject_moves SET state='fenced' WHERE move_id=?",
+                           (self.move_id,))
+        if sstate == 'conflict':
+            return self._resolve_conflict(totals)
+        if fenced_now and on_boundary is not None:
+            # Both transactions are committed and closed before the callback.
+            on_boundary('source_fenced')
+        return self._activate_or_resolve(totals, on_boundary)
+
+    def _resolve_conflict(self, totals):
+        with self._metered(self.target_path, totals) as db:
+            observation = db.execute(
+                'SELECT observation FROM move_collisions WHERE move_id=? LIMIT 1',
+                (self.move_id,)).fetchone()
+        self._record_window(totals)
+        raise SubjectMoveError('id_conflict',
+                               'an inbound observation id is already owned locally',
+                               observation=observation[0] if observation else None)
+
+    def _record_window(self, totals):
+        self.last_commit_changes = totals['changes']
+        self.last_commit_statements = totals['statements']
+        self.last_commit_steps = totals['steps']
+
+    def _activate_or_resolve(self, totals, on_boundary):
+        # Reopen the source to learn where the earlier attempt stopped; never
+        # unfence it speculatively before the target outcome is known.
+        with self._metered(self.source_path, totals) as db:
+            sstate = db.execute('SELECT state FROM subject_moves WHERE move_id=?',
+                                (self.move_id,)).fetchone()[0]
+        if sstate == 'done':
+            with self._metered(self.target_path, totals) as db:
+                result = db.execute(
+                    'SELECT imported_count FROM subject_moves WHERE move_id=?',
+                    (self.move_id,)).fetchone()[0]
+            self._record_window(totals)
+            return result
+        if sstate == 'conflict':
+            return self._resolve_conflict(totals)
+        return self._run_activation(totals, on_boundary)
+
+    def _run_activation(self, totals, on_boundary):
+        conflict_id = None
+        with self._metered(self.target_path, totals) as db:
+            tstate = db.execute('SELECT state FROM subject_moves WHERE move_id=?',
+                                (self.move_id,)).fetchone()[0]
+            if tstate == 'done':
+                # The previous attempt already activated the target but died
+                # before marking the source: finish only the durable bookkeeping.
+                imported = db.execute(
+                    'SELECT imported_count FROM subject_moves WHERE move_id=?',
+                    (self.move_id,)).fetchone()[0]
+            elif tstate == 'conflict':
+                # The target already resolved a previous attempt as a conflict.
+                collision = db.execute(
+                    'SELECT observation FROM move_collisions WHERE move_id=? LIMIT 1',
+                    (self.move_id,)).fetchone()
+                conflict_id = collision[0] if collision else None
+            else:
+                db.execute("UPDATE subject_moves SET state='committing' WHERE move_id=?",
+                           (self.move_id,))
+                collision = db.execute(
+                    'SELECT observation FROM move_collisions WHERE move_id=? LIMIT 1',
+                    (self.move_id,)).fetchone()
+                imported = db.execute(
+                    'SELECT imported_count FROM subject_moves WHERE move_id=?',
+                    (self.move_id,)).fetchone()[0]
+                if collision is not None:
+                    db.execute("UPDATE subject_moves SET state='conflict' WHERE move_id=?",
+                               (self.move_id,))
+                    conflict_id = collision[0]
+                else:
+                    conflict_id = None
+                    self._activate(db, imported)
+                    db.execute("UPDATE subject_moves SET state='done' WHERE move_id=?",
+                               (self.move_id,))
+        if tstate != 'done' and conflict_id is not None:
+            with self._metered(self.source_path, totals) as db:
+                db.execute("UPDATE subject_moves SET state='conflict' WHERE move_id=?",
+                           (self.move_id,))
+            self._record_window(totals)
+            raise SubjectMoveError('id_conflict',
+                                   'an inbound observation id is already owned locally',
+                                   observation=conflict_id)
+        with self._metered(self.source_path, totals) as db:
+            # Idempotent: a reopened source already marked done is untouched.
+            cursor = db.execute(
+                "UPDATE subject_moves SET state='done', imported_count=? "
+                "WHERE move_id=? AND state!='done'", (imported, self.move_id))
+            source_marked_here = cursor.rowcount > 0
+        # target_active follows the source's own transition to done, so it is
+        # delivered once even when resuming after a crash between the target's
+        # activation commit and the source bookkeeping commit.
+        if source_marked_here and on_boundary is not None:
+            # Both databases are committed; no write transaction is held.
+            on_boundary('target_active')
+        self._record_window(totals)
+        return imported
+
+    def _activate(self, db, imported):
+        """Install the prepared successor tables in pure-DDL, bounded writes."""
+        obs_shadow = self._obs_shadow()
+        refs_shadow = self._refs_shadow()
+        for trigger in ('move_obs_mirror_%s' % self._suffix,
+                        'move_obs_upd_mirror_%s' % self._suffix,
+                        'move_refs_mirror_%s' % self._suffix,
+                        'move_refs_upd_mirror_%s' % self._suffix):
+            db.execute('DROP TRIGGER IF EXISTS %s' % trigger)
+        # The shadow already holds the complete successor content: every local
+        # observation and rate point plus the inbound ones.  Swap it in while
+        # retaining the old tables for a rollback-free, single-commit switch.
+        db.execute('DROP TABLE IF EXISTS move_obs_old_%s' % self._suffix)
+        db.execute('DROP TABLE IF EXISTS move_refs_old_%s' % self._suffix)
+        db.execute('ALTER TABLE observations RENAME TO move_obs_old_%s' % self._suffix)
+        db.execute('ALTER TABLE %s RENAME TO observations' % obs_shadow)
+        db.execute('ALTER TABLE refs RENAME TO move_refs_old_%s' % self._suffix)
+        db.execute('ALTER TABLE %s RENAME TO refs' % refs_shadow)
+        db.execute('DROP TABLE move_obs_old_%s' % self._suffix)
+        db.execute('DROP TABLE move_refs_old_%s' % self._suffix)
+        # The backfill trigger belongs to the rate-plan schema; keep it live on
+        # the new table when that schema is present.
+        if self._has_rate_schema(db):
+            db.execute('DROP TRIGGER IF EXISTS observations_000_obs_seq')
+            db.execute('CREATE TRIGGER observations_000_obs_seq AFTER INSERT ON observations '
+                       'WHEN NEW.obs_seq IS NULL BEGIN UPDATE observations SET obs_seq='
+                       '(SELECT COALESCE(MAX(obs_seq),0)+1 FROM observations) '
+                       'WHERE id=NEW.id; END')
+        db.execute('DELETE FROM move_shadows WHERE move_id=?', (self.move_id,))
+        # Private stage/collision rows are retained: a reopened commit must be
+        # able to replay the exact count and the exact id_conflict.
