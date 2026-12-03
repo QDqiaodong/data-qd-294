@@ -106,7 +106,8 @@ class Archive:
         writer.execute('BEGIN')
         writer.execute("UPDATE refs SET price=999 WHERE subject='sku-1' AND start=0")
         for index in range(500):
-            writer.execute('INSERT INTO observations VALUES (?,?,?,?,?)',
+            writer.execute('INSERT INTO observations (id, subject, tick, matched_start, price) '
+                           'VALUES (?,?,?,?,?)',
                            ('tx3-%03d' % index, 'sku-1', 1000 + index, 0, 999))
         header, frames = parse_wal(str(self.live) + '-wal')
         writer.rollback()

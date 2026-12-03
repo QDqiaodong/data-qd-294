@@ -207,7 +207,7 @@ class PeriodCloseTests(unittest.TestCase):
                 db.execute('CREATE TABLE receipts (sequence INTEGER PRIMARY KEY, observation TEXT, '
                            'old_start INTEGER, old_price INTEGER, new_start INTEGER, new_price INTEGER)')
                 db.execute("INSERT INTO refs VALUES ('sku-1', 0, 100)")
-                db.execute("INSERT INTO observations VALUES ('old', 'sku-1', 5, 0, 100)")
+                db.execute("INSERT INTO observations (id, subject, tick, matched_start, price) VALUES ('old', 'sku-1', 5, 0, 100)")
                 db.execute('INSERT INTO receipts (observation, old_start, old_price, new_start, '
                            'new_price) VALUES (?,?,?,?,?)', ('old', None, None, 0, 100))
                 db.commit()

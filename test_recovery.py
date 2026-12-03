@@ -211,7 +211,7 @@ class RealWalRecoveryTests(unittest.TestCase):
                        'old_start INTEGER, old_price INTEGER, new_start INTEGER, '
                        'new_price INTEGER)')
             db.execute("INSERT INTO refs VALUES ('sku-1', 0, 100)")
-            db.execute("INSERT INTO observations VALUES ('old', 'sku-1', 5, 0, 100)")
+            db.execute("INSERT INTO observations (id, subject, tick, matched_start, price) VALUES ('old', 'sku-1', 5, 0, 100)")
             db.commit()
         manifest = dict(self.archive.manifest, base_sha256=sha256_file(legacy))
         target = self.root / 'legacy-copy.db'
@@ -268,7 +268,7 @@ class RealWalRecoveryTests(unittest.TestCase):
         shutil.copyfile(live, base)
 
         connection.execute('BEGIN IMMEDIATE')
-        connection.executemany('INSERT INTO observations VALUES (?,?,?,?,?)',
+        connection.executemany('INSERT INTO observations (id, subject, tick, matched_start, price) VALUES (?,?,?,?,?)',
                                [('g%04d' % index, 'sku-1', 10 + index, 0, 100)
                                 for index in range(300)])
         connection.commit()
@@ -276,7 +276,7 @@ class RealWalRecoveryTests(unittest.TestCase):
         first_pages = int.from_bytes(first[-1][4:8], 'big')
 
         connection.execute('BEGIN IMMEDIATE')
-        connection.executemany('INSERT INTO observations VALUES (?,?,?,?,?)',
+        connection.executemany('INSERT INTO observations (id, subject, tick, matched_start, price) VALUES (?,?,?,?,?)',
                                [('h%04d' % index, 'sku-1', 1000 + index, 0, 100)
                                 for index in range(400)])
         connection.commit()

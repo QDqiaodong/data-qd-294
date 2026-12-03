@@ -90,6 +90,72 @@ refusals carry `WalRecoveryError.reason`.  A base error is reported before the
 minimum-commit and target-identity decisions; a stale target fingerprint never
 lets this call overwrite the target.
 
+## Staged rate plans with a budgeted, one-shot publish
+
+Preparing a batch of reference-price changes must never expose a half-loaded
+rate card, and the publish itself cannot rescan and rewrite every event while
+holding the write lock. The rate-plan API therefore splits preparation from
+publication: the work is paged ahead of time into private working copies, while
+ordinary `observe`/`revise` continue against the committed tables, and the
+publish swaps whole tables in one short committed boundary.
+
+- `start_rate_plan(plan_id, edits)` registers up to 32 edits over at most 8
+  subjects; the candidate card is the current reference card with those points
+  inserted or replaced. Only one plan may be active at a time.
+- `rate_plan_step(plan_id, *, limit=256)` recomputes at most `limit` involved
+  events per call and returns `(ready, changed, exposure_cents)`. The exposure
+  is the exact integer sum of per-event absolute amount differences (`None`
+  treated as zero), with no 64-bit overflow.
+- `publish_rate_plan(plan_id, *, max_exposure_cents)` publishes in one
+  transaction. A stale or unfinished cut raises `RatePlanError('not_ready')`
+  before the budget check; an exposure above the cap raises `over_budget`. A
+  retry with the same budget returns the stored result without new entries; a
+  different budget raises `plan_conflict`.
+- `cancel_rate_plan(plan_id)` drops an unpublished plan and frees its id.
+
+New observations, effective reference revisions, and newly sealed periods that
+cover involved events invalidate a ready cut until preparation reaches ready
+again; no-op revisions, observation replays and unrelated subjects do not. The
+publish appends ordinary `Correction` rows ordered by
+`(subject, tick, id)`, keeps sealed original books untouched, and appends the
+sealed-period differences through `settlement_adjustments`. The measured write
+window stays within 256 changed rows, 256 tracked statements and 20,000 VDBE
+steps even for the 32,768-event scenario (see `rate_plan_scale_check.py`).
+
+```python
+from enrichment import Enricher, RatePlanError
+
+store = Enricher('rates.db')
+store.revise('meter', 0, 100)
+for event_id, tick in (('a', 5), ('b', 15), ('c', 25)):
+    store.observe(event_id, 'meter', tick)
+
+# Stage the new card and page through the preparation work.
+store.start_rate_plan('batch-7', [('meter', 0, 140)])
+while True:
+    ready, changed, exposure = store.rate_plan_step('batch-7', limit=2)
+    if ready:
+        break
+print('prepared', changed, exposure)          # 3 120
+
+# Finance rejects the budget first: live prices and correction streams are
+# untouched, and the same prepared result can be retried with a new budget.
+try:
+    store.publish_rate_plan('batch-7', max_exposure_cents=100)
+except RatePlanError as error:
+    print(error.reason)                       # over_budget
+print(store.observe('a', 'meter', 5))        # Match(effective_from=0, price_cents=100)
+
+changed, exposure = store.publish_rate_plan('batch-7', max_exposure_cents=120)
+print('published', changed, exposure)        # 3 120
+print(store.observe('a', 'meter', 5))        # Match(effective_from=0, price_cents=140)
+```
+
+Invalid identifiers, edits, limits or budgets raise `ValueError` (booleans are
+not accepted as integers); the other expected refusals raise `RatePlanError`
+with a `.reason` of `not_ready`, `over_budget`, `plan_conflict`, `busy` or
+`unknown_plan`.
+
 ## Run locally
 
 Requires Python 3.9+ with SQLite 3.24+ and the standard library. The inputs are synthetic SKU events in a temporary database. The tests also inject a SQLite receipt-write rejection after an earlier receipt insert and check that the whole revision rolls back.
@@ -99,6 +165,8 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -B rate_plan_acceptance.py    # acceptance scenario 1, prints amounts/reasons
+.venv/bin/python -B rate_plan_scale_check.py   # 32k-event publish window cost
 .venv/bin/python -B recovery_demo.py
 .venv/bin/python -B recovery_scale_check.py   # Linux peak-RSS check
 ```

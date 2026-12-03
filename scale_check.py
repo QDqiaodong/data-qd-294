@@ -30,9 +30,9 @@ def main():
         store.revise('small', 0, 100)
         with sqlite3.connect(path) as db:
             db.execute('BEGIN')
-            db.executemany('INSERT INTO observations VALUES (?,?,?,?,?)',
+            db.executemany('INSERT INTO observations (id, subject, tick, matched_start, price) VALUES (?,?,?,?,?)',
                            [(event_id, 'big', 0, 0, 100) for event_id in big])
-            db.executemany('INSERT INTO observations VALUES (?,?,?,?,?)',
+            db.executemany('INSERT INTO observations (id, subject, tick, matched_start, price) VALUES (?,?,?,?,?)',
                            [(event_id, 'small', 0, 0, 100) for event_id in small])
             db.commit()
             db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
