@@ -156,6 +156,90 @@ not accepted as integers); the other expected refusals raise `RatePlanError`
 with a `.reason` of `not_ready`, `over_budget`, `plan_conflict`, `busy` or
 `unknown_plan`.
 
+## Correction review tickets, retirement and reclamation
+
+The correction stream can be retired without losing work that a reviewer has
+already claimed. A *review ticket* is a durable, subject-scoped reader that
+survives process restarts and protects every correction it still owes from
+physical reclamation.
+
+- `open_correction_review(review, subject, *, after_sequence=0)` pins the
+  database-wide correction high-water mark at open time and returns it. The
+  ticket only ever serves this subject's corrections strictly after
+  `after_sequence` up to that bound; corrections written later never join.
+  Review ids are 1–32 ASCII characters (`A-Za-z0-9_-`) and can never be
+  reused, even after the ticket is closed. If this subject already has a
+  retired correction whose sequence is greater than `after_sequence`, the call
+  raises `CorrectionReviewError('history_retired')` and creates nothing; other
+  subjects' retirements do not affect it. Reusing an id raises
+  `CorrectionReviewError('review_conflict')`.
+- `read_correction_review(review, *, limit=128)` returns one page of
+  `Correction` tuples in original sequence order. After a non-empty page is
+  pulled it stays pending and every subsequent call returns that same page
+  (even with a different `limit` or from another process) until it is
+  acknowledged. `ack_correction_review(review, through_sequence)` only accepts
+  the pending page's last sequence, advances the confirmed position and
+  releases those records; passing the current position is an idempotent
+  retry, anything else raises `CorrectionReviewError('ack_mismatch')`.
+- `close_correction_review(review)` abandons the ticket and drops its
+  protection; closing again is harmless. Reading or acknowledging an unknown
+  or closed ticket raises `KeyError`.
+- `retire_corrections(through_sequence)` declares every issued correction at
+  or below the cutoff retired and returns the effective (monotonic) cutoff,
+  which starts at `0`. Retirement changes read eligibility only. Afterwards
+  the legacy global `corrections(after_sequence)` raises
+  `CorrectionReviewError('history_retired')` if it has missed a retired
+  correction; when not behind it reads exactly as before.
+- `reclaim_corrections()` physically deletes retired corrections that no open
+  ticket protects, then vacuums the space back to the filesystem. It returns
+  `(discarded, protected)`: rows first released in this call, and retired rows
+  still protected at the end. A correction covered by several tickets is
+  counted once and stays until every owning ticket confirms or closes.
+  Online (non-retired) corrections are never deleted.
+
+Correction sequences are never reused after reclamation: the durable
+high-water mark keeps both ordinary `revise` corrections and the next
+published rate-plan batch continuing after the highest sequence ever issued.
+All ticket, cutoff and protection state lives in the main database
+directory, so claim, read and acknowledge can run in different processes.
+
+```python
+from enrichment import Enricher, CorrectionReviewError
+
+store = Enricher('meter.db')
+
+# A reviewer claims the audit subject and works through stable pages.
+upper = store.open_correction_review('r1', 'audit')
+delivered = []
+while True:
+    page = store.read_correction_review('r1', limit=64)
+    if not page:
+        break
+    delivered.extend(page)                       # hand the page downstream
+    store.ack_correction_review('r1', page[-1].sequence)  # confirm the whole page
+store.close_correction_review('r1')
+
+# Later, operations retires the old stream (a no-op-safe, monotonic cutoff)...
+cutoff = store.retire_corrections(upper)
+
+# ...and, inside a brief write pause, reclaims whatever no live ticket protects.
+discarded, protected = store.reclaim_corrections()
+print('released %d corrections, %d still protected' % (discarded, protected))
+
+# A consumer that never held a ticket is told it has missed history:
+try:
+    store.corrections(0)
+except CorrectionReviewError as error:
+    print(error.reason)                            # history_retired
+```
+
+Invalid review ids, sequences or limits raise `ValueError` (booleans are not
+accepted as integers). The expected review refusals raise
+`CorrectionReviewError` with a `.reason` of `review_conflict`,
+`history_retired` or `ack_mismatch`. Stores that never call these entry
+points keep their original on-disk layout and the legacy
+`corrections()` behavior unchanged.
+
 ## Run locally
 
 Requires Python 3.9+ with SQLite 3.24+ and the standard library. The inputs are synthetic SKU events in a temporary database. The tests also inject a SQLite receipt-write rejection after an earlier receipt insert and check that the whole revision rolls back.
@@ -167,6 +251,7 @@ python3 -m venv .venv
 .venv/bin/python -B demo.py
 .venv/bin/python -B rate_plan_acceptance.py    # acceptance scenario 1, prints amounts/reasons
 .venv/bin/python -B rate_plan_scale_check.py   # 32k-event publish window cost
+.venv/bin/python -B retirement_acceptance.py   # cross-process review/retire/reclaim + space reclaimed
 .venv/bin/python -B recovery_demo.py
 .venv/bin/python -B recovery_scale_check.py   # Linux peak-RSS check
 ```

@@ -9,6 +9,7 @@ from typing import NamedTuple, Optional
 
 _PERIOD_PATTERN = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
 _PLAN_PATTERN = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
+_REVIEW_PATTERN = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
 _MAX_PLAN_EDITS = 32
 _MAX_PLAN_SUBJECTS = 8
 _MAX_POINTS_PER_SUBJECT = 256
@@ -63,6 +64,12 @@ class RatePlanError(Exception):
         self.reason = reason
 
 
+class CorrectionReviewError(Exception):
+    def __init__(self, reason, detail='correction review cannot proceed'):
+        super().__init__('%s: %s' % (reason, detail))
+        self.reason = reason
+
+
 def _match(effective_from, price):
     return None if effective_from is None else Match(effective_from, price)
 
@@ -70,6 +77,18 @@ def _match(effective_from, price):
 def _time(value):
     if type(value) is not int or not 0 <= value < 2**63:
         raise ValueError('expected nonnegative 64-bit integer time')
+
+
+def _seq64(value, label='sequence'):
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError('expected nonnegative 64-bit integer %s' % label)
+    return value
+
+
+def _review_id(value):
+    if not isinstance(value, str) or _REVIEW_PATTERN.fullmatch(value) is None:
+        raise ValueError('expected 1-32 character ASCII review id')
+    return value
 
 
 def _key(value):
@@ -361,6 +380,39 @@ class Enricher:
                    '(SELECT COALESCE(MAX(obs_seq),0)+1 FROM observations) '
                    'WHERE id=NEW.id; END')
 
+    def _has_review_schema(self, db):
+        names = {r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        return 'correction_reviews' in names
+
+    def _ensure_review_schema(self, db):
+        """Provision (once) every object the correction-review flow relies on.
+
+        The maintenance tables are created lazily, just like the rate-plan
+        ones, so stores that never retire or review corrections keep their
+        original on-disk layout.  ``correction_meta`` owns the issued
+        high-water mark so correction sequences survive physical reclamation.
+        """
+        if self._has_review_schema(db):
+            return
+        db.execute('CREATE TABLE IF NOT EXISTS correction_meta ('
+                   'id INTEGER PRIMARY KEY CHECK (id=1), '
+                   'max_sequence INTEGER NOT NULL, retire_through INTEGER NOT NULL)')
+        max_seq = db.execute('SELECT COALESCE(MAX(sequence),0) FROM receipts').fetchone()[0]
+        db.execute('INSERT INTO correction_meta (id, max_sequence, retire_through) '
+                   'VALUES (1, ?, 0)', (max_seq,))
+        db.execute('CREATE TABLE IF NOT EXISTS correction_subject_retired ('
+                   'subject TEXT PRIMARY KEY, through_sequence INTEGER NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS correction_reviews ('
+                   'review TEXT PRIMARY KEY, subject TEXT NOT NULL, '
+                   'after_sequence INTEGER NOT NULL, upper_sequence INTEGER NOT NULL, '
+                   'ack_sequence INTEGER NOT NULL, state TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS correction_review_pages ('
+                   'review TEXT NOT NULL, slot INTEGER NOT NULL, '
+                   'sequence INTEGER NOT NULL, PRIMARY KEY (review, slot))')
+        db.execute('CREATE INDEX IF NOT EXISTS correction_review_pages_review '
+                   'ON correction_review_pages (review, sequence)')
+
     @contextmanager
     def _db(self, *, write=False):
         with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
@@ -456,28 +508,254 @@ class Enricher:
                 args += (end,)
             affected = db.execute(query + ' ORDER BY tick,id', args).fetchall()
             sealed = db.execute("SELECT period, start, end FROM periods WHERE state='sealed'").fetchall()
+            review_ready = self._has_review_schema(db)
+            if review_ready:
+                # Allocate from the persistent high-water mark rather than the
+                # receipts table itself, so sequences are never reused after
+                # retired rows have been physically reclaimed.
+                next_seq = db.execute(
+                    'SELECT max_sequence+1 FROM correction_meta WHERE id=1').fetchone()[0]
             receipts = []
             for observation, tick, old_start, old in affected:
                 db.execute('UPDATE observations SET matched_start=?, price=? WHERE id=?',
                            (start, price_cents, observation))
-                cursor = db.execute('INSERT INTO receipts '
-                                    '(observation,old_start,old_price,new_start,new_price) '
-                                    'VALUES (?,?,?,?,?)',
-                                    (observation, old_start, old, start, price_cents))
-                receipts.append(Correction(cursor.lastrowid, observation, _match(old_start, old),
+                if review_ready:
+                    db.execute('INSERT INTO receipts '
+                               '(sequence,observation,old_start,old_price,new_start,new_price) '
+                               'VALUES (?,?,?,?,?,?)',
+                               (next_seq, observation, old_start, old, start, price_cents))
+                    seq = next_seq
+                    next_seq += 1
+                else:
+                    cursor = db.execute('INSERT INTO receipts '
+                                        '(observation,old_start,old_price,new_start,new_price) '
+                                        'VALUES (?,?,?,?,?)',
+                                        (observation, old_start, old, start, price_cents))
+                    seq = cursor.lastrowid
+                receipts.append(Correction(seq, observation, _match(old_start, old),
                                            Match(start, price_cents)))
                 period = self._period_at(sealed, tick)
                 if period is not None:
                     self._record_sealed_change(db, period, observation, price_cents)
+            if review_ready and affected:
+                db.execute('UPDATE correction_meta SET max_sequence=? WHERE id=1',
+                           (next_seq - 1,))
             return tuple(receipts)
 
     def corrections(self, after_sequence=0):
-        _time(after_sequence)
+        _seq64(after_sequence)
         with self._db() as db:
+            if self._has_review_schema(db):
+                retire_through = db.execute(
+                    'SELECT retire_through FROM correction_meta WHERE id=1').fetchone()[0]
+                # A global reader that never pinned a ticket has lost access to
+                # every retired correction past its cursor, even when the rows
+                # have not been physically reclaimed yet.
+                if retire_through > after_sequence:
+                    raise CorrectionReviewError(
+                        'history_retired',
+                        'retired corrections at or before sequence %d are no longer '
+                        'globally readable' % retire_through)
             rows = db.execute('SELECT * FROM receipts WHERE sequence>? ORDER BY sequence',
                               (after_sequence,)).fetchall()
             return tuple(Correction(seq, observation, _match(old_start, old), Match(start, new))
                          for seq, observation, old_start, old, start, new in rows)
+
+    # ------------------------------------------------------------------
+    # Correction retirement: review tickets, retirement and reclamation
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _correction_tuple(row):
+        seq, observation, old_start, old, start, new = row
+        return Correction(seq, observation, _match(old_start, old), Match(start, new))
+
+    def _review_row(self, db, review):
+        if not self._has_review_schema(db):
+            raise KeyError(review)
+        row = db.execute(
+            'SELECT review, subject, after_sequence, upper_sequence, ack_sequence, state '
+            'FROM correction_reviews WHERE review=?', (review,)).fetchone()
+        if row is None or row[5] == 'closed':
+            raise KeyError(review)
+        return row
+
+    def open_correction_review(self, review, subject, *, after_sequence=0):
+        _review_id(review)
+        _key(subject)
+        _seq64(after_sequence, 'after_sequence')
+        with self._db(write=True) as db:
+            self._ensure_review_schema(db)
+            max_sequence = db.execute(
+                'SELECT max_sequence FROM correction_meta WHERE id=1').fetchone()[0]
+            if after_sequence > max_sequence:
+                raise ValueError('after_sequence cannot exceed the highest issued sequence')
+            if db.execute('SELECT 1 FROM correction_reviews WHERE review=?',
+                          (review,)).fetchone() is not None:
+                raise CorrectionReviewError('review_conflict',
+                                            'review id %r is already in use' % review)
+            # The eligibility check uses this subject's own retirement mark,
+            # never the database-wide cutoff: another subject's retirement
+            # must not block the ticket.
+            retired = db.execute(
+                'SELECT through_sequence FROM correction_subject_retired WHERE subject=?',
+                (subject,)).fetchone()
+            if retired is not None and retired[0] > after_sequence:
+                raise CorrectionReviewError(
+                    'history_retired',
+                    'subject %r has retired corrections past sequence %d'
+                    % (subject, after_sequence))
+            db.execute('INSERT INTO correction_reviews '
+                       '(review, subject, after_sequence, upper_sequence, ack_sequence, state) '
+                       "VALUES (?,?,?,?,?, 'open')",
+                       (review, subject, after_sequence, max_sequence, after_sequence))
+            return max_sequence
+
+    def read_correction_review(self, review, *, limit=128):
+        _review_id(review)
+        limit = _limit(limit)
+        with self._db(write=True) as db:
+            _rid, subject, after_sequence, upper, ack, _state = self._review_row(db, review)
+            pending = db.execute(
+                'SELECT sequence FROM correction_review_pages WHERE review=? ORDER BY slot',
+                (review,)).fetchall()
+            if pending:
+                # A pulled page is pinned until acknowledged; changing the
+                # limit or reopening the process cannot change its contents.
+                placeholders = ','.join('?' * len(pending))
+                rows = db.execute(
+                    'SELECT r.sequence, r.observation, r.old_start, r.old_price, '
+                    'r.new_start, r.new_price FROM receipts AS r '
+                    'JOIN correction_review_pages AS p ON p.sequence=r.sequence AND p.review=? '
+                    'WHERE r.sequence IN (%s) ORDER BY r.sequence' % placeholders,
+                    (review, *(row[0] for row in pending))).fetchall()
+                return tuple(self._correction_tuple(row) for row in rows)
+            rows = db.execute(
+                'SELECT r.sequence, r.observation, r.old_start, r.old_price, '
+                'r.new_start, r.new_price FROM receipts AS r '
+                'JOIN observations AS o ON o.id=r.observation '
+                'WHERE o.subject=? AND r.sequence>? AND r.sequence<=? '
+                'ORDER BY r.sequence LIMIT ?',
+                (subject, ack, upper, limit)).fetchall()
+            if not rows:
+                return ()
+            db.executemany('INSERT INTO correction_review_pages (review, slot, sequence) '
+                           'VALUES (?,?,?)',
+                           ((review, slot, row[0]) for slot, row in enumerate(rows)))
+            return tuple(self._correction_tuple(row) for row in rows)
+
+    def ack_correction_review(self, review, through_sequence):
+        _review_id(review)
+        _seq64(through_sequence, 'through_sequence')
+        with self._db(write=True) as db:
+            _rid, _subject, _after, upper, ack, _state = self._review_row(db, review)
+            pending = db.execute(
+                'SELECT sequence FROM correction_review_pages WHERE review=? ORDER BY slot',
+                (review,)).fetchall()
+            if not pending:
+                # Idempotent retry of the already confirmed position; any other
+                # position has no pending page to advance through.
+                if through_sequence == ack:
+                    return ack
+                raise CorrectionReviewError('ack_mismatch',
+                                            'no pending page ends at sequence %d'
+                                            % through_sequence)
+            last_pending = pending[-1][0]
+            if through_sequence != last_pending:
+                raise CorrectionReviewError('ack_mismatch',
+                                            'pending page ends at sequence %d, not %d'
+                                            % (last_pending, through_sequence))
+            db.execute('DELETE FROM correction_review_pages WHERE review=?', (review,))
+            db.execute('UPDATE correction_reviews SET ack_sequence=? WHERE review=?',
+                       (through_sequence, review))
+            return through_sequence
+
+    def close_correction_review(self, review):
+        _review_id(review)
+        with self._db(write=True) as db:
+            if not self._has_review_schema(db):
+                raise KeyError(review)
+            row = db.execute('SELECT state FROM correction_reviews WHERE review=?',
+                             (review,)).fetchone()
+            if row is None:
+                raise KeyError(review)
+            if row[0] == 'closed':
+                return
+            db.execute('DELETE FROM correction_review_pages WHERE review=?', (review,))
+            db.execute("UPDATE correction_reviews SET state='closed' WHERE review=?",
+                       (review,))
+
+    def retire_corrections(self, through_sequence):
+        _seq64(through_sequence, 'through_sequence')
+        with self._db(write=True) as db:
+            self._ensure_review_schema(db)
+            max_sequence = db.execute(
+                'SELECT max_sequence FROM correction_meta WHERE id=1').fetchone()[0]
+            if through_sequence > max_sequence:
+                raise ValueError('retirement cutoff cannot exceed the highest issued sequence')
+            current = db.execute(
+                'SELECT retire_through FROM correction_meta WHERE id=1').fetchone()[0]
+            effective = max(current, through_sequence)
+            db.execute('UPDATE correction_meta SET retire_through=? WHERE id=1', (effective,))
+            if through_sequence > current:
+                # Record the actual highest retired sequence per subject.  The
+                # receipts rows may later be reclaimed, so the marks are the
+                # only durable evidence a new ticket can consult.
+                marks = db.execute(
+                    'SELECT o.subject, MAX(r.sequence) FROM receipts AS r '
+                    'JOIN observations AS o ON o.id=r.observation '
+                    'WHERE r.sequence<=? GROUP BY o.subject', (through_sequence,)).fetchall()
+                for subject, mark in marks:
+                    db.execute('INSERT INTO correction_subject_retired (subject, through_sequence) '
+                               'VALUES (?,?) ON CONFLICT(subject) DO UPDATE SET '
+                               'through_sequence=MAX(through_sequence, excluded.through_sequence)',
+                               (subject, mark))
+            return effective
+
+    def reclaim_corrections(self):
+        with self._db(write=True) as db:
+            self._ensure_review_schema(db)
+            retire_through = db.execute(
+                'SELECT retire_through FROM correction_meta WHERE id=1').fetchone()[0]
+            if retire_through == 0:
+                return (0, 0)
+            try:
+                # A retired row is protected while any open ticket still owes
+                # it: either it sits in an unacknowledged pulled page or it
+                # remains inside the ticket's unread range.  Multiple tickets
+                # protecting the same sequence collapse through DISTINCT.
+                db.execute('CREATE TEMP TABLE _reclaim_protected '
+                           '(sequence INTEGER PRIMARY KEY)')
+                db.execute('INSERT INTO _reclaim_protected '
+                           'SELECT DISTINCT p.sequence FROM correction_review_pages AS p '
+                           'JOIN correction_reviews AS v ON v.review=p.review '
+                           "WHERE v.state='open'")
+                db.execute('INSERT OR IGNORE INTO _reclaim_protected '
+                           'SELECT r.sequence FROM receipts AS r '
+                           'JOIN observations AS o ON o.id=r.observation '
+                           'JOIN correction_reviews AS v ON v.subject=o.subject '
+                           "WHERE v.state='open' AND r.sequence>v.ack_sequence "
+                           'AND r.sequence<=v.upper_sequence')
+                before = db.execute('SELECT COUNT(*) FROM receipts WHERE sequence<=?',
+                                    (retire_through,)).fetchone()[0]
+                db.execute('DELETE FROM receipts WHERE sequence<=? AND sequence NOT IN '
+                           '(SELECT sequence FROM _reclaim_protected)', (retire_through,))
+                discarded = before - db.execute(
+                    'SELECT COUNT(*) FROM receipts WHERE sequence<=?',
+                    (retire_through,)).fetchone()[0]
+                protected = db.execute(
+                    'SELECT COUNT(*) FROM _reclaim_protected AS p WHERE p.sequence<=?',
+                    (retire_through,)).fetchone()[0]
+            finally:
+                db.execute('DROP TABLE IF EXISTS _reclaim_protected')
+        if discarded:
+            # Return the freed pages to the filesystem.  VACUUM needs no other
+            # transaction on this connection; the maintenance window guarantees
+            # no concurrent writer, and -wal/-shm are removed on close.
+            with closing(sqlite3.connect(self.path, timeout=30)) as compact:
+                compact.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                compact.execute('VACUUM')
+                compact.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        return (discarded, protected)
 
     def start_period_close(self, period, start, end):
         _period_id(period)
@@ -883,7 +1161,13 @@ class Enricher:
         db.execute('CREATE TABLE receipts_sh (sequence INTEGER PRIMARY KEY, observation TEXT, '
                    'old_start INTEGER, old_price INTEGER, new_start INTEGER, new_price INTEGER)')
         db.execute('INSERT INTO receipts_sh SELECT * FROM receipts')
-        max_seq = db.execute('SELECT COALESCE(MAX(sequence),0) FROM receipts').fetchone()[0]
+        if self._has_review_schema(db):
+            # Reclaimed rows are gone from receipts but their sequences remain
+            # issued; the batch must continue past the durable high-water mark.
+            max_seq = db.execute(
+                'SELECT max_sequence FROM correction_meta WHERE id=1').fetchone()[0]
+        else:
+            max_seq = db.execute('SELECT COALESCE(MAX(sequence),0) FROM receipts').fetchone()[0]
         db.execute('INSERT INTO receipts_sh (sequence, observation, old_start, old_price, '
                    'new_start, new_price) SELECT ? + rid, observation, old_start, old_price, '
                    'new_start, new_price FROM _stage_receipts', (max_seq,))
@@ -1045,6 +1329,14 @@ class Enricher:
                 db.execute('INSERT INTO refs VALUES (?,?,?) '
                            'ON CONFLICT(subject, start) DO UPDATE SET price=excluded.price',
                            (subject, start, price))
+            if self._has_review_schema(db):
+                # The swapped-in receipts continue the global sequence range;
+                # keep the durable high-water mark ahead of them so later
+                # revisions keep allocating past the published batch even once
+                # the old rows have been reclaimed.
+                top = db.execute('SELECT COALESCE(MAX(sequence),0) FROM receipts').fetchone()[0]
+                db.execute('UPDATE correction_meta SET max_sequence=MAX(max_sequence, ?) WHERE id=1',
+                           (top,))
             db.execute('UPDATE rate_plans SET state=?, budget=?, published_changed=?, '
                        'published_exposure_text=? WHERE plan_id=?',
                        ('published', str(max_exposure_cents), changed,
