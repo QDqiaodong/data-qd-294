@@ -347,6 +347,109 @@ other expected refusals raise `SubjectMoveError` with a `.reason` of
 `move_conflict`, `not_owner`, `handoff_in_progress`, `not_ready` or
 `id_conflict`.
 
+## Publishing read-only query editions to an edge
+
+A central collector keeps the observations and the tick-effective rate card in
+a SQLite store. The edge值班 process answers read-only observation lookups but
+cannot always receive observation bodies; small control packets can still get
+through. `edge_lookup.py` publishes an immutable query edition from the existing
+store and lets an independent edge install it without ever opening the source.
+
+`LookupPublisher(source_path, edition_dir)` opens the existing store and
+publishes into its own directory (created if absent). A publisher reopened on
+the same directory keeps serving the editions already published there.
+
+- `publish(edition, *, on_cut=None)` freezes the cut committed before this call
+  into edition `edition` and returns it. The cut contains every observation and
+  rate point committed up to that moment; later source writes never change it.
+  `on_cut`, when given, is called once after the cut is fixed and before the
+  edition is readable; it may synchronously write to the store through another
+  `Enricher` (those writes belong to a later cut). If it raises, the edition is
+  not readable and retrying the same number takes a fresh cut. Publishing an
+  already successful edition returns it without a new cut or callback; an
+  unpublished older number raises `EdgeLookupError('edition_conflict')`.
+  Versions are increasing 32-bit positive integers (booleans are rejected).
+- `control(base, edition)` returns a `bytes` packet installing `edition` on an
+  edge currently at `base` (`base=0` means nothing installed). Compare the
+  actual query results at both endpoints: a value that changed and then
+  returned to the same answer stays usable. The packet is complete — installing
+  it needs no body, shared directory, second packet or source access — and is
+  at most 98,304 bytes, first installs included. Every successful edition is
+  kept, so an edge may jump several versions.
+- `fetch(edition, observation)` returns the body for one key of one edition,
+  including an explicit "not this id" answer, so the receiver can tell it from
+  a body that never arrived. Old editions stay readable. Asking for an
+  unpublished edition raises `EdgeLookupError('unknown_edition')`; invalid
+  versions, ids, callbacks or argument types raise `ValueError`.
+
+`EdgeLookup(fetch)` takes the body transport `fetch(edition, observation)`
+returning `bytes` or `None` on a missing body. `apply_control(packet)` installs
+the packet, returns the serving edition and verifies it targets the current
+source and baseline: the first install must carry `base=0`, and a wrong source,
+wrong baseline or delayed packet raises `EdgeLookupError('base_mismatch')`
+leaving the current edition and its cache untouched. Re-sending the packet that
+installed the current edition returns that edition unchanged. Malformed packets
+raise `invalid_control`. Installation never calls the transport.
+
+`lookup(observation)` returns `(edition, record)`, where `record` is
+`(subject, tick, match)` for a stored id (`match` is `None` for an unmatched
+event) and `None` for an id that has never appeared. With no edition installed
+it raises `no_edition`. Up to 128 proved results are cached in-process, positives
+and negatives sharing the limit. Every transition keeps only cached keys whose
+two-endpoint answer is identical, and those are answered by the new edition
+without content; a changed `Match`, a previously absent id that now exists, or
+any unproved key asks the transport at most once per lookup. A missing body
+raises `payload_unavailable`; a body for another edition, key or a malformed
+one raises `payload_mismatch`. Failures are not cached, and other keys keep
+working; once content returns the lookup may be retried.
+
+```python
+import os, tempfile
+from edge_lookup import EdgeLookup, EdgeLookupError, LookupPublisher
+from enrichment import Enricher
+
+work = tempfile.mkdtemp()
+source = os.path.join(work, 'meter.db')
+editions = os.path.join(work, 'editions')
+store = Enricher(source)
+store.revise('meter', 0, 100)
+store.observe('a', 'meter', 5)
+
+pub = LookupPublisher(source, editions)
+pub.publish(1)
+
+bodies = {}                                   # the content channel's carrier
+
+def fetch(edition, key):
+    return bodies.get((edition, key))
+
+edge = EdgeLookup(fetch)
+print(edge.apply_control(pub.control(0, 1)))  # 1
+
+bodies[(1, 'a')] = pub.fetch(1, 'a')          # a body arrived
+print(edge.lookup('a'))                       # (1, ('meter', 5, Match(0, 100)))
+print(edge.lookup('never'))                   # (1, None) — negative cached
+
+store.revise('meter', 0, 140)                 # ordinary source write
+pub.publish(2)
+print(edge.apply_control(pub.control(1, 2)))  # 2, no transport calls
+try:
+    print(edge.lookup('a'))                   # cached 100 no longer valid
+except EdgeLookupError as error:
+    print(error.reason)                       # payload_unavailable
+bodies[(2, 'a')] = pub.fetch(2, 'a')
+print(edge.lookup('a'))                       # (2, ('meter', 5, Match(0, 140)))
+```
+
+New deployments keep at most four successful editions, at most 32,768
+observations across 8 subjects, 256 rate points per subject and 512 UTF-8 bytes
+each for ids and subjects. Starting from the first successful cut, all later
+editions together add at most 64 observation ids. Later changes go through
+`observe` and `revise` only (including retries); the ordinary entry points and
+legacy stores keep their existing contracts. `edge_lookup_scale_check.py`
+measures both control packets on the 32,704-event scenario, runs the edge with
+the source and edition directory removed, and counts actual transport calls.
+
 ## Run locally
 
 Requires Python 3.9+ with SQLite 3.33+ and the standard library. The inputs are synthetic SKU events in a temporary database. The tests also inject a SQLite receipt-write rejection after an earlier receipt insert and check that the whole revision rolls back.
@@ -364,6 +467,9 @@ python3 -m venv .venv
 .venv/bin/python -B subject_move_scale_check.py # 16k-row handoff switch window cost
 .venv/bin/python -B recovery_demo.py
 .venv/bin/python -B recovery_scale_check.py   # Linux peak-RSS check
+.venv/bin/python -B edge_lookup_demo.py        # publish/install/retry after a body loss
+.venv/bin/python -B edge_lookup_acceptance.py  # cross-process publish, on_cut and channel-down retry
+.venv/bin/python -B edge_lookup_scale_check.py # 32,704-event control-packet bytes and off-line edge
 ```
 
 Expected demonstration output:
